@@ -231,10 +231,39 @@ def upload_to_release(repo, tag, file_path, asset_name, token):
         )
     rel_res.raise_for_status()
     rel = rel_res.json()
+    rel_id = rel["id"]
 
-    for asset in rel.get("assets", []):
+    # Fetch assets (up to 100 per page) to delete duplicates & auto-prune old cache so 1000-asset limit is never hit
+    all_assets = []
+    for page in range(1, 12):
+        a_res = requests.get(
+            f"https://api.github.com/repos/{repo}/releases/{rel_id}/assets?per_page=100&page={page}",
+            headers=headers,
+            timeout=15
+        )
+        if not a_res.ok:
+            break
+        batch = a_res.json()
+        if not batch:
+            break
+        all_assets.extend(batch)
+        if len(batch) < 100:
+            break
+
+    # 1. Delete existing asset with the same name
+    for asset in all_assets:
         if asset.get("name") == asset_name:
             requests.delete(f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}", headers=headers, timeout=15)
+
+    # 2. Auto-prune oldest assets if total > 200 so GitHub's 1000-asset release limit is never reached
+    if len(all_assets) > 200:
+        all_assets.sort(key=lambda a: a.get("created_at", ""))
+        for old_asset in all_assets[:len(all_assets) - 180]:
+            if old_asset.get("name") != asset_name:
+                try:
+                    requests.delete(f"https://api.github.com/repos/{repo}/releases/assets/{old_asset['id']}", headers=headers, timeout=10)
+                except Exception:
+                    pass
 
     upload_url = rel["upload_url"].split("{")[0] + f"?name={quote(asset_name)}"
     with open(file_path, "rb") as f:
@@ -244,7 +273,9 @@ def upload_to_release(repo, tag, file_path, asset_name, token):
             data=f,
             timeout=300
         )
-    up_res.raise_for_status()
+    if not up_res.ok:
+        print(f"Upload error {up_res.status_code}: {up_res.text}", flush=True)
+        up_res.raise_for_status()
     print(f"Uploaded: {up_res.json().get('browser_download_url')}")
 
 
