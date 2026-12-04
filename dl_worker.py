@@ -113,7 +113,7 @@ def get_segments(child_url):
     ]
 
 
-def build_mp4(segments, out_mp4_path):
+def build_mp4(segments, out_mp4_path, audio_segments=None):
     tmp_dir = tempfile.mkdtemp(prefix="as_dl_")
     tl = threading.local()
     mirrors, failed_hosts = get_healthy_mirrors()
@@ -129,8 +129,8 @@ def build_mp4(segments, out_mp4_path):
             tl.s = s
         return tl.s
 
-    def fetch_seg(idx, url, attempts=5):
-        p = os.path.join(tmp_dir, f"seg_{idx:05d}.ts")
+    def fetch_seg(prefix, idx, url, attempts=5):
+        p = os.path.join(tmp_dir, f"{prefix}_{idx:05d}.ts")
         if os.path.isfile(p) and os.path.getsize(p) > 512:
             return
         parsed = urlparse(url)
@@ -154,25 +154,68 @@ def build_mp4(segments, out_mp4_path):
             time.sleep(0.15 * (a + 1))
 
     with ThreadPoolExecutor(max_workers=24) as pool:
-        futs = [pool.submit(fetch_seg, i, u) for i, u in enumerate(segments)]
+        futs = [pool.submit(fetch_seg, "vid", i, u) for i, u in enumerate(segments)]
+        if audio_segments:
+            futs += [pool.submit(fetch_seg, "aud", i, u) for i, u in enumerate(audio_segments)]
         for fut in as_completed(futs):
             fut.result()
 
     merged_ts = os.path.join(tmp_dir, "merged.ts")
     with open(merged_ts, "wb") as out_f:
         for i in range(len(segments)):
-            p = os.path.join(tmp_dir, f"seg_{i:05d}.ts")
+            p = os.path.join(tmp_dir, f"vid_{i:05d}.ts")
             if os.path.isfile(p):
                 with open(p, "rb") as in_f:
                     shutil.copyfileobj(in_f, out_f, length=524288)
 
-    subprocess.run([
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-fflags", "+genpts+igndts",
-        "-i", merged_ts,
-        "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
-        out_mp4_path
-    ], check=True)
+    merged_audio = None
+    if audio_segments:
+        merged_audio = os.path.join(tmp_dir, "merged_audio.ts")
+        with open(merged_audio, "wb") as out_f:
+            for i in range(len(audio_segments)):
+                p = os.path.join(tmp_dir, f"aud_{i:05d}.ts")
+                if os.path.isfile(p):
+                    with open(p, "rb") as in_f:
+                        shutil.copyfileobj(in_f, out_f, length=524288)
+        if not os.path.getsize(merged_audio):
+            merged_audio = None
+
+    if merged_audio:
+        cmd1 = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-fflags", "+genpts+igndts",
+            "-i", merged_ts, "-i", merged_audio,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
+            out_mp4_path
+        ]
+        cmd2 = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-fflags", "+genpts+igndts",
+            "-i", merged_ts, "-i", merged_audio,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            out_mp4_path
+        ]
+    else:
+        cmd1 = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-fflags", "+genpts+igndts",
+            "-i", merged_ts,
+            "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
+            out_mp4_path
+        ]
+        cmd2 = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-fflags", "+genpts+igndts",
+            "-i", merged_ts,
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            out_mp4_path
+        ]
+
+    res = subprocess.run(cmd1)
+    if res.returncode != 0 or not os.path.isfile(out_mp4_path) or os.path.getsize(out_mp4_path) < 102400:
+        subprocess.run(cmd2, check=True)
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -227,25 +270,37 @@ def main():
     safe_title = re.sub(r'_+', '_', safe_title).strip('_') or f"anime_{args.anime_id}"
     asset_name = f"{safe_title}_{args.quality}.mp4" if str(args.movie) == "1" else f"{safe_title}_Ep_{args.ep}_{args.quality}.mp4"
     child_url = args.child_url.strip()
-    if not child_url:
+    audio_url = None
+    try:
         master = resolve_master_m3u8(args.anime_id, args.ep, args.title)
         res = requests.get(master, headers=MEGAPLAY_HEADERS, timeout=12)
-        lines = res.text.split("\n")
-        qualities = {}
-        for i, l in enumerate(lines):
-            if "RESOLUTION=" in l:
-                m = re.search(r"RESOLUTION=(\d+)x(\d+)", l)
-                lbl = f"{m.group(2)}p" if m else "720p"
-                for j in range(i + 1, len(lines)):
-                    nl = lines[j].strip()
-                    if nl and not nl.startswith("#"):
-                        qualities[lbl] = nl if nl.startswith("http") else urljoin(master, nl)
-                        break
-        child_url = qualities.get(args.quality) or list(qualities.values())[0]
+        if res.ok:
+            lines = res.text.split("\n")
+            qualities = {}
+            for i, l in enumerate(lines):
+                if l.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in l and 'URI="' in l:
+                    m_aud = re.search(r'URI="([^"]+)"', l)
+                    if m_aud and (not audio_url or "DEFAULT=YES" in l):
+                        u = m_aud.group(1).strip()
+                        audio_url = u if u.startswith("http") else urljoin(master, u)
+                if "RESOLUTION=" in l:
+                    m = re.search(r"RESOLUTION=(\d+)x(\d+)", l)
+                    lbl = f"{m.group(2)}p" if m else "720p"
+                    for j in range(i + 1, len(lines)):
+                        nl = lines[j].strip()
+                        if nl and not nl.startswith("#"):
+                            qualities[lbl] = nl if nl.startswith("http") else urljoin(master, nl)
+                            break
+            if not child_url and qualities:
+                child_url = qualities.get(args.quality) or list(qualities.values())[0]
+    except Exception:
+        if not child_url:
+            raise
 
     segments = get_segments(child_url)
+    audio_segments = get_segments(audio_url) if audio_url else None
     out_mp4 = os.path.join(tempfile.gettempdir(), asset_name)
-    build_mp4(segments, out_mp4)
+    build_mp4(segments, out_mp4, audio_segments=audio_segments)
     upload_to_release(args.repo, args.tag, out_mp4, asset_name, token)
 
 
