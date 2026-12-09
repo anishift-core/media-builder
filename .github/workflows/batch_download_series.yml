@@ -1,0 +1,64 @@
+name: AniShift VIP Batch Series ZIP Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      anime_id:
+        description: "AniList Anime ID"
+        required: true
+      eps:
+        description: "Episode Range (e.g. 1-12 or all)"
+        required: true
+        default: "all"
+      quality:
+        description: "Target Quality (e.g. 1080p, 720p, 480p)"
+        required: true
+        default: "720p"
+      title:
+        description: "Anime Title"
+        required: false
+        default: "Anime"
+      subs:
+        description: "Include Sinhala Subtitles (1 or 0)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: batch-${{ github.event.inputs.anime_id }}-${{ github.event.inputs.eps }}-${{ github.event.inputs.quality }}-${{ github.event.inputs.subs }}
+  cancel-in-progress: false
+
+jobs:
+  build-batch-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build & Upload Batch ZIP to Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python batch_worker.py \
+            --anime-id "${{ github.event.inputs.anime_id }}" \
+            --eps "${{ github.event.inputs.eps }}" \
+            --quality "${{ github.event.inputs.quality }}" \
+            --title "${{ github.event.inputs.title }}" \
+            --subs "${{ github.event.inputs.subs }}" \
+            --repo "${{ github.repository }}" \
+            --tag "dl-cache"
