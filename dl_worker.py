@@ -103,9 +103,41 @@ def get_healthy_mirrors():
     return mirrors, failed
 
 
+def unwrap_proxy_url(u):
+    if not u:
+        return u
+    from urllib.parse import urlparse, parse_qs
+    parsed = urlparse(u)
+    if "/m3u8-proxy" in parsed.path or "/ts-proxy" in parsed.path:
+        inner = (parse_qs(parsed.query).get("url") or [""])[0]
+        if inner:
+            return inner
+    return u
+
+
 def get_segments(child_url):
-    res = requests.get(child_url, headers=MEGAPLAY_HEADERS, timeout=12)
-    res.raise_for_status()
+    child_url = unwrap_proxy_url(child_url)
+    from urllib.parse import urlparse
+    mirrors, failed_hosts = get_healthy_mirrors()
+    parsed = urlparse(child_url)
+    candidates = [child_url]
+    if "/anime/" in parsed.path:
+        healed = [f"https://{m}{parsed.path}{('?' + parsed.query) if parsed.query else ''}" for m in mirrors]
+        candidates = (healed + [child_url]) if (parsed.hostname and parsed.hostname.lower() in failed_hosts) else ([child_url] + [u for u in healed if u != child_url])
+
+    res = None
+    for cand in candidates:
+        try:
+            r = requests.get(cand, headers=MEGAPLAY_HEADERS, timeout=12)
+            if r.ok:
+                res = r
+                child_url = cand
+                break
+        except Exception:
+            pass
+    if res is None:
+        res = requests.get(child_url, headers=MEGAPLAY_HEADERS, timeout=12)
+        res.raise_for_status()
     return [
         (line.strip() if line.strip().startswith("http") else urljoin(child_url, line.strip()))
         for line in res.text.split("\n")
